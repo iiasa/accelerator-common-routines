@@ -36,6 +36,9 @@ RUN apt-get update && apt-get install -y libuv1-dev && rm -rf /var/lib/apt/lists
 # All build steps run as root with HOME pointed at the coder home, so that
 # rootless builders never have to exec a process as UID 65534 ('nobody').
 ENV HOME=/home/coder
+# Pods run as UID 65534 (nobody, login shell /usr/sbin/nologin). Without SHELL, the
+# VS Code terminal falls back to that login shell and exits at once.
+ENV SHELL=/bin/bash
 
 # --- R: Configure user-level library for packages ---
 # Ensures install.packages() doesn't fail on permission errors or prompt interactively
@@ -45,14 +48,18 @@ RUN mkdir -p /home/coder/R/library && \
 
 # --- Disable Settings ---
 RUN mkdir -p /home/coder/.local/share/code-server/User && \
-    echo '{"chat.disableAIFeatures": true, "chat.editor.enabled": false}' > /home/coder/.local/share/code-server/User/settings.json
+    echo '{"chat.disableAIFeatures": true, "chat.editor.enabled": false, "security.workspace.trust.enabled": false, "terminal.integrated.defaultProfile.linux": "bash", "extensions.autoUpdate": false, "extensions.autoCheckUpdates": false}' > /home/coder/.local/share/code-server/User/settings.json
 
 # Install extensions
 RUN code-server --install-extension Anthropic.claude-code \
-    && code-server --install-extension Google.google-antigravity \
+    && code-server --install-extension openai.chatgpt \
     && code-server --install-extension ms-python.python \
     && code-server --install-extension ms-toolsai.jupyter \
     && code-server --install-extension REditorSupport.r
+
+# Codex (openai.chatgpt) refuses to start unless CODEX_HOME (/home/coder/.codex) exists.
+# /home/coder/.claude holds container-local Claude credentials when sessions persist to wdrv.
+RUN mkdir -p /home/coder/.codex /home/coder/.claude
 
 # Copy the entrypoint script
 COPY --chown=65534:65534 ./vscode/entrypoint.sh /usr/bin/entrypoint.sh
