@@ -2,6 +2,7 @@ import os
 import csv
 import json
 import pytest
+import pyarrow.parquet as pq
 from unittest.mock import patch
 from service import CsvRegionalTimeseriesVerificationService, TemplateSchemaError
 
@@ -62,12 +63,31 @@ class TestPathwaysRealData:
             dataset_template_id=TEMPLATE_ID,
             job_token="test-token",
             original_filepath="test_data.csv",
+            output_directory=str(tmp_path / "output"),
         )
+        original_content = csv_path.read_bytes()
 
         svc()
 
         assert len(svc.errors) == 0, f"Unexpected errors: {svc.errors}"
-        assert csv_path.exists(), "Original file should retain sorted content after replace"
+        assert csv_path.read_bytes() == original_content, "Original file must not be changed"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["output", "test_data.csv"]
+
+        table = pq.read_table(tmp_path / "output" / "test_data.csv.parquet")
+        assert table.column_names == svc.validated_headers
+        rows = table.to_pylist()
+        assert [(r["region"], r["year"]) for r in rows] == [
+            ("at00", "2000"), ("at00", "2001"), ("de00", "2000"), ("de00", "2001"),
+        ]
+        assert rows[0]["item"] == ["all", "fl", "forest"]
+
+        # Only the original file is registered, with no supporting files
+        assert mock_ipc.call_args.args[0] == "test_data.csv"
+        assert mock_ipc.call_args.args[3] == []
+
+        # An earlier output is never overwritten
+        with pytest.raises(FileExistsError):
+            svc()
 
     
 
@@ -178,3 +198,58 @@ class TestCaseSensitivityAndWhitespace:
         validation_row, _ = rows[0]
         assert validation_row["region"] == "at00"
         assert validation_row["units"] == "Mha"
+
+
+@patch("service.register_validation_via_ipc", return_value=True)
+@pytest.mark.parametrize("omit", [None, "True"])
+def test_omit_invalid_rows_registers_valid_rows_file(mock_ipc, omit, pathways_template, requests_mock, tmp_path, monkeypatch):
+    for name in ["VERIFY_ONLY", "OMIT_INVALID_ROWS"]:
+        monkeypatch.delenv(name, raising=False)
+    if omit:
+        monkeypatch.setenv("OMIT_INVALID_ROWS", omit)
+    monkeypatch.setenv("ACC_JOB_GATEWAY_SERVER", "http://fake-gateway:8000")
+    monkeypatch.setenv("PROJECT_SLUG", "proj")
+    monkeypatch.setenv("JOB_ID", "42")
+    requests_mock.get(
+        f"http://fake-gateway:8000/api/v1/ajob-cli/dataset-template-detail/{TEMPLATE_ID}/",
+        json={"rules": pathways_template},
+    )
+
+    csv_path = tmp_path / "data.csv"
+    original_content = (
+        "Model,Scenario,Region,Variable,Item,Units,Year,Value,Note\n"
+        "g4m,baseline,DE00 ,area,all|fl,Mha,2000,1.5,x\n"
+        "g4m,baseline,nowhere,area,all,Mha,2000,2.5,y\n"
+        "g4m,baseline,at00,area,all,Mha,2001,3.5,z\n"
+    )
+    csv_path.write_text(original_content, encoding="utf-8")
+    output = tmp_path / "output"
+
+    svc = CsvRegionalTimeseriesVerificationService(
+        filename=str(csv_path),
+        dataset_template_id=TEMPLATE_ID,
+        job_token="test-token",
+        original_filepath="proj/data.csv",
+        output_directory=str(output),
+    )
+
+    if not omit:
+        with pytest.raises(ValueError, match="Invalid data"):
+            svc()
+        assert not output.exists()
+        mock_ipc.assert_not_called()
+        return
+
+    svc()
+
+    assert csv_path.read_text(encoding="utf-8") == original_content
+    assert sorted(p.name for p in output.iterdir()) == ["data.csv.parquet", "data_valid_rows.csv"]
+    assert (output / "data_valid_rows.csv").read_text(encoding="utf-8").splitlines() == [
+        "model,scenario,region,variable,item,units,year,value,note",
+        "g4m,baseline,de00,area,all|fl,mha,2000,1.5,x",
+        "g4m,baseline,at00,area,all,mha,2001,3.5,z",
+    ]
+    assert pq.read_table(output / "data.csv.parquet").num_rows == 2
+    assert mock_ipc.call_args.args[0] == "proj/job-outputs/42/data_valid_rows.csv"
+    assert mock_ipc.call_args.args[3] == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["data.csv", "output"]
