@@ -5,6 +5,7 @@ import csv
 import uuid
 import itertools
 import time
+import shutil
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -73,7 +74,7 @@ class CaseInsensitiveDict(dict):
 
 def lower_header(iterator):
     """Lowercase only the header line so column matching is case-insensitive.
-    Data values keep their original case and must match the template exactly."""
+    Case of data values is handled per dimension, see `case_sensitive_dimensions`."""
     first = next(iterator, None)
     if first is not None:
         yield first.lower()
@@ -132,7 +133,8 @@ class CsvRegionalTimeseriesVerificationService():
         ram_required=4 * 1024**3,
         disk_required=6 * 1024**3,
         cores_required=1,
-        original_filepath: Optional[str]=None
+        original_filepath: Optional[str]=None,
+        output_directory='/mnt/output'
     ):   
 
         self.dataset_template_id = dataset_template_id
@@ -145,6 +147,16 @@ class CsvRegionalTimeseriesVerificationService():
 
         self.csv_fieldnames = csv_fieldnames
         self.original_filepath = original_filepath
+
+        # Anything written to the output directory is collected as job output
+        self.output_parquet_filepath = os.path.join(
+            output_directory, f"{os.path.basename(self.filename)}.parquet"
+        )
+        # With OMIT_INVALID_ROWS, the valid rows are written to this file, which is
+        # registered as validated in place of the input file
+        self.output_valid_rows_filepath = os.path.join(
+            output_directory, f"{os.path.basename(self.filename).split('.csv')[0]}_valid_rows.csv"
+        )
         
         # Remove csv extensiopn from filename and add validation.csv. filename is relative filepath
         self.temp_validated_filepath = (
@@ -154,6 +166,8 @@ class CsvRegionalTimeseriesVerificationService():
         self.temp_sorted_filepath = (
             f"{self.filename.split('.csv')[0]}_sorted.csv"
         )
+
+        self.omit_invalid_rows = os.environ.get('OMIT_INVALID_ROWS') in ['True', 'true', '1', 'TRUE']
 
         self.errors = dict()
         self.invalid_row_count = 0
@@ -198,6 +212,52 @@ class CsvRegionalTimeseriesVerificationService():
 
         self.region_dimension = self.rules['root_schema_declarations']['region_dimension']
 
+        self.set_case_sensitivity_rules()
+
+    def set_case_sensitivity_rules(self):
+        """Dimensions listed in the optional `case_sensitive_dimensions` declaration must match
+        the template exactly. All other dimensions are case-insensitive."""
+        dimensions = self.rules['root_schema_declarations'].get('case_sensitive_dimensions')
+
+        if not dimensions or dimensions == 'not defined':
+            dimensions = []
+
+        if not isinstance(dimensions, list):
+            raise TemplateSchemaError(
+                f"'case_sensitive_dimensions' must be a list of dimensions (found: {dimensions!r})"
+            )
+
+        self.case_sensitive_dimensions = {dimension.strip().lower() for dimension in dimensions}
+
+        # {field: {lowercased map key: map key as spelled in the template}}
+        self.template_spellings = {}
+        for field in self.rules['root']['properties']:
+            spellings = self.template_spellings[field.lower()] = {}
+            for map_key in self.get_map_documents(field) or {}:
+                spellings.setdefault(map_key.lower(), map_key)
+
+    def is_case_sensitive(self, field):
+        return field.lower() in self.case_sensitive_dimensions
+
+    def normalize_case(self, field, value):
+        """Case-insensitive dimensions take the template's spelling if the value is
+        in the template map, and are lowercased otherwise."""
+        if not isinstance(value, str) or self.is_case_sensitive(field):
+            return value
+        if value in (self.get_map_documents(field) or {}):
+            return value
+        lowered = value.lower()
+        return self.template_spellings.get(field.lower(), {}).get(lowered, lowered)
+
+    @staticmethod
+    def fold_case(value):
+        """Lowercase a string, or every string in a collection, for comparison."""
+        if isinstance(value, str):
+            return value.lower()
+        if isinstance(value, (list, tuple, set, dict)):
+            return [item.lower() if isinstance(item, str) else item for item in value]
+        return value
+
 
     def preprocess_row(self, row, schema):
         """ Temporary row to validate array represented as string"""
@@ -240,7 +300,14 @@ class CsvRegionalTimeseriesVerificationService():
     def validate_row_data(self, row):
         # Strip stray leading/trailing whitespace (e.g. 'growing_stock ') from all string values
         row = CaseInsensitiveDict({k: v.strip() if isinstance(v, str) else v for k, v in row.items()})
+        for field in row:
+            row[field] = self.normalize_case(field, row[field])
+
         validation_row = self.preprocess_row(row.copy(), self.rules['root'])
+        for field, value in validation_row.items():
+            if isinstance(value, list):
+                validation_row[field] = [self.normalize_case(field, item) for item in value]
+
         try:
             CustomValidator(
                 validation_row,
@@ -275,6 +342,8 @@ class CsvRegionalTimeseriesVerificationService():
                 
             for row_key in extra_template_validators.keys():
                 lhs = row[row_key]
+                case_sensitive = self.is_case_sensitive(row_key)
+                comparable = (lambda value: value) if case_sensitive else self.fold_case
 
                 condition_object = extra_template_validators[row_key]
 
@@ -287,13 +356,13 @@ class CsvRegionalTimeseriesVerificationService():
                         rhs = self.get_value_from__mapping_pointers(rhs_value_pointer, self.rules, validation_row)
 
                         if condition == 'value_equals':
-                            if lhs != rhs:
+                            if comparable(lhs) != comparable(rhs):
                                 raise ValueError(
                                     f'{lhs} in {row_key} column must be equal to {rhs}.'
                                 )
                         
                         if condition == 'is_subset_of_map':
-                            if not lhs in rhs:
+                            if comparable(lhs) not in comparable(rhs):
                                 raise ValueError(
                                     f'{lhs} in {row_key} column must be member of {rhs}.'
                                 )
@@ -315,7 +384,7 @@ class CsvRegionalTimeseriesVerificationService():
                         
                         pattern = regexf.format(**resolved_fcontext)
 
-                        if not re.match(pattern, lhs.strip()):
+                        if not re.match(pattern, lhs.strip(), 0 if case_sensitive else re.IGNORECASE):
                             raise ValueError(f"Value {lhs}  did not match pattern {pattern}")
 
         # Harvest metadata only after the row has passed every check
@@ -392,6 +461,7 @@ class CsvRegionalTimeseriesVerificationService():
             )
 
             self.validate_csv_columns(reader.fieldnames)
+            self.csv_columns = reader.fieldnames
 
             for row in reader:
                 row.pop('restkeys', None)
@@ -441,8 +511,19 @@ class CsvRegionalTimeseriesVerificationService():
 
         passed_rows = self.create_associated_parquet(rows)
 
-        for _ in passed_rows:
-            pass
+        if not self.omit_invalid_rows:
+            for _ in passed_rows:
+                pass
+            return
+
+        # Keep the valid rows, cleaned the same way as the Parquet output
+        with open(self.temp_validated_filepath, 'w', newline='', encoding='utf-8') as valid_rows_file:
+            writer = None
+            for _, original_row in passed_rows:
+                if writer is None:
+                    writer = csv.DictWriter(valid_rows_file, fieldnames=self.csv_columns, extrasaction='ignore')
+                    writer.writeheader()
+                writer.writerow(original_row)
         
     
     def delete_local_file(self, filepath):
@@ -551,8 +632,7 @@ class CsvRegionalTimeseriesVerificationService():
                     print(f"Row Data: {row_data}")
                 print("\n" + "!" * 80)
 
-                omit_invalid_rows = os.environ.get('OMIT_INVALID_ROWS') in ['True', 'true', '1', 'TRUE']
-                if not omit_invalid_rows:
+                if not self.omit_invalid_rows:
                     raise ValueError("Invalid data: Data does not comply with template rules.")
 
                 print(f"OMIT_INVALID_ROWS is set. Omitted {self.invalid_row_count} invalid row(s); continuing with {self.valid_row_count} valid row(s).")
@@ -565,9 +645,8 @@ class CsvRegionalTimeseriesVerificationService():
                 return
 
 
-            print("Sorting and generating CSV using Parquet...")
+            print("Sorting and generating output Parquet...")
             import pyarrow.compute as pc
-            import pyarrow.csv as pa_csv
 
             t_start = time.time()
             parquet_filepath = self.temp_sorted_filepath + '.parquet'
@@ -607,62 +686,37 @@ class CsvRegionalTimeseriesVerificationService():
             sorted_table = table.take(sorted_indices)
             print(f"✅ Sorted table in {time.time() - t_sort:.2f}s")
 
-            # Write directly to the sorted CSV
-            t_csv = time.time()
-            print("Writing sorted CSV...")
-            # Convert list columns back to their x-split string representation for CSV output
-            columns_to_cast = {}
-            for col_name in sorted_table.schema.names:
-                col_type = sorted_table.schema.field(col_name).type
-                if pa.types.is_list(col_type) or pa.types.is_large_list(col_type):
-                    prop = self.rules.get("root", {}).get("properties", {}).get(col_name, {})
-                    splitter = prop.get("x-split", ",")
-                    items = [sorted_table.column(col_name)]
-                    joined_strs = [splitter.join(x.as_py()) if x.as_py() else "" for x in items[0]]
-                    columns_to_cast[col_name] = pa.array(joined_strs, type=pa.string())
-            if columns_to_cast:
-                sorted_table = sorted_table.drop(list(columns_to_cast.keys()))
-                for name, arr in columns_to_cast.items():
-                    sorted_table = sorted_table.append_column(pa.field(name, pa.string()), arr)
-            pa_csv.write_csv(sorted_table, self.temp_sorted_filepath)
-            print(f"✅ Wrote sorted CSV in {time.time() - t_csv:.2f}s")
-            print(f"🎉 Parquet-based sorting and CSV export completed in {time.time() - t_start:.2f}s")
-
-            from pathlib import Path
-
-            Path(self.temp_sorted_filepath).replace(
-                Path(self.filename)
+            t_write = time.time()
+            print(f"Writing sorted Parquet to '{self.output_parquet_filepath}'...")
+            if os.path.exists(self.output_parquet_filepath):
+                raise FileExistsError(
+                    f"Output '{self.output_parquet_filepath}' already exists. "
+                    "Files with the same name cannot be validated in one job."
+                )
+            if self.omit_invalid_rows and os.path.exists(self.output_valid_rows_filepath):
+                raise FileExistsError(
+                    f"Output '{self.output_valid_rows_filepath}' already exists. "
+                    "Files with the same name cannot be validated in one job."
+                )
+            os.makedirs(os.path.dirname(self.output_parquet_filepath), exist_ok=True)
+            pq.write_table(
+                sorted_table,
+                self.output_parquet_filepath,
+                compression='snappy',
+                row_group_size=100_000
             )
-            print('File replaced')
+            print(f"✅ Wrote sorted Parquet in {time.time() - t_write:.2f}s")
+            print(f"🎉 Sorting and Parquet export completed in {time.time() - t_start:.2f}s")
 
-            s3_parquet_filename = f"{self.original_filepath}.parquet"
-
-            if s3_parquet_filename.startswith("/"):
-                s3_parquet_filename = '/'.join(s3_parquet_filename.split("/")[2:])
+            if self.omit_invalid_rows:
+                shutil.move(self.temp_validated_filepath, self.output_valid_rows_filepath)
+                print(f"Valid rows written to '{self.output_valid_rows_filepath}'")
+                validated_filepath = (
+                    f"{os.environ['PROJECT_SLUG']}/job-outputs/{os.environ['JOB_ID']}/"
+                    f"{os.path.basename(self.output_valid_rows_filepath)}"
+                )
             else:
-                s3_parquet_filename = '/'.join(s3_parquet_filename.split("/")[1:])
-
-
-            
-            dest = Path(f"{self.filename}.parquet")
-           
-            if dest.exists():
-                
-                # print(f"\nERROR: Could not remove existing validation supporting file '{dest}'.")
-                # print("This file already exists and is locked. Either the dataset has already been validated,")
-                # print("or another validation process is still running. Please check the Accelerator portal")
-                # print("and remove any existing validation for this dataset before retrying.")
-                
-                # raise ValueError
-
-                # Path(dest).replace(
-                #                 Path(f"{self.temp_sorted_filepath}.parquet")
-                # )
-
-                Path(f"{self.temp_sorted_filepath}.parquet").rename(dest)
-            else:
-                            
-                Path(f"{self.temp_sorted_filepath}.parquet").rename(dest)
+                validated_filepath = self.original_filepath
 
             # Monkey patch serializer
             def monkey_patched_json_encoder_default(encoder, obj):
@@ -674,10 +728,10 @@ class CsvRegionalTimeseriesVerificationService():
             # Monkey patch serializer
 
             register_validation_via_ipc(
-                self.original_filepath,
+                validated_filepath,
                 int(self.dataset_template_id),
                 self.validation_metadata,
-                [f"{self.original_filepath}.parquet"]
+                []
             )
             print('Validation complete')
 

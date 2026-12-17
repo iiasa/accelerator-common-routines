@@ -10,14 +10,16 @@ By default, float data is stored as Int16 with a scale and offset per band. This
 2. Copies each file once to local scratch (`WORK_DIR`, default `/mnt/tmp`), so the network drive is read only once, as one sequential stream.
 3. Sets the CRS or nodata if overridden, then calculates per-band statistics in one pass.
 4. For float data, unless `LOSSLESS=true`: converts the values to Int16 with a scale and offset per band (see [Float data](#float-data-int16-by-default-or-lossless)).
-5. Writes the COG and moves it to `outputs/`, where the agent collects it as job output. The scratch folder is always removed afterwards.
+5. Writes the COG in the scratch folder, then moves it to `/mnt/output/`, where it is collected as job output. The scratch folder is always removed afterwards.
 
 Outputs are named after the input file:
 
 | Mode | Output |
 |---|---|
-| default (single- or multi-band input) | `outputs/<name>.tif` with all bands |
-| `SPLIT_BANDS=true`, multi-band input | `outputs/<name>_band_<N>.tif`, one per band |
+| default (single- or multi-band input) | `/mnt/output/<name>.tif` with all bands |
+| `SPLIT_BANDS=true`, multi-band input | `/mnt/output/<name>_band_<N>.tif`, one per band |
+
+With `DEVELOPMENT` set, outputs go to `./outputs` instead of `/mnt/output`.
 
 ## What the output looks like
 
@@ -25,7 +27,7 @@ Outputs are named after the input file:
 - **Compression.** DEFLATE, with predictor 2 for integers and predictor 3 for floats. A predictor only reorders bytes and changes no values.
 - **256 × 256 tiles** for the full resolution and the overviews.
 - **Band interleaved** for multi-band files. A viewer showing one band fetches only that band's tiles, not all bands.
-- **Sparse.** Tiles that are entirely nodata are not stored; readers fill them with nodata without any request.
+- **All tiles stored.** Tiles that are entirely nodata are still written; they compress to about 0.5 KB each. GDAL could skip them (`SPARSE_OK`), but geotiff.js 2.x, which many web viewers use (COG Explorer, older OpenLayers), fails on skipped tiles. In a test it could not draw any view that included one.
 - **Statistics on each band**: `STATISTICS_MINIMUM/MAXIMUM/MEAN/STDDEV/VALID_PERCENT`, used by GDAL and viewers for the colour stretch.
 - **Metadata carried over**: band descriptions, band and dataset tags, colour table.
 - **Overviews** down to a single tile. The resampling is chosen per file (see `OVERVIEW_RESAMPLING`).

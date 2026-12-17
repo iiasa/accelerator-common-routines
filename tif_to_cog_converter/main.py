@@ -33,9 +33,9 @@ from rio_cogeo.profiles import cog_profiles
 DEVELOPMENT = os.environ.get('DEVELOPMENT', None)
 
 # Selected files are mounted from the workspace drive; anything written
-# to OUTPUT_DIRECTORY is collected by the agent as job output.
+# to OUTPUT_DIRECTORY (/mnt/output in jobs) is collected as job output.
 WDRV_ROOT = '/mnt/wdrv'
-OUTPUT_DIRECTORY = 'outputs'
+OUTPUT_DIRECTORY = 'outputs' if DEVELOPMENT else '/mnt/output'
 WORK_ROOT = os.environ.get('WORK_DIR', '/mnt/tmp')
 
 TILE_SIZE = 256
@@ -217,7 +217,9 @@ def prepare_source(local_path, work_dir):
 
     Returns the path of the file to convert into a COG.
     """
-    with rasterio.open(local_path, 'r+') as src:
+    # The local copy is a throwaway intermediate, so breaking an input COG's
+    # layout by updating it is fine; GDAL refuses the update without this option.
+    with rasterio.open(local_path, 'r+', IGNORE_COG_LAYOUT_BREAK='YES') as src:
         if src.crs is None:
             crs_override = os.environ.get('INPUT_FILE_CRS')
             if not crs_override:
@@ -281,9 +283,10 @@ def get_cog_profile(src, band_count):
         'predictor': 3 if is_float_dtype(dtype) else 2,
         # Band interleaved: a viewer showing one band fetches only that band's tiles.
         'interleave': 'band' if band_count > 1 else 'pixel',
-        # Tiles that are entirely nodata are not written; readers fill them with
-        # nodata without any request.
-        'sparse_ok': True,
+        # Write every tile, even all-nodata ones (~0.5 KB each compressed).
+        # Skipping them (SPARSE_OK) breaks geotiff.js 2.x, used by many web
+        # viewers (COG Explorer, older OpenLayers): reading a skipped tile throws.
+        'sparse_ok': False,
         'BIGTIFF': 'IF_SAFER',
     })
     return profile
