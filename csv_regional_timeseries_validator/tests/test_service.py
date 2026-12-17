@@ -3,7 +3,7 @@ import csv
 import json
 import pytest
 from unittest.mock import patch
-from service import CsvRegionalTimeseriesVerificationService
+from service import CsvRegionalTimeseriesVerificationService, TemplateSchemaError
 
 
 TEMPLATE_ID = 999
@@ -71,10 +71,14 @@ class TestPathwaysRealData:
 
     
 
-class TestStrictMatchingAndWhitespace:
-    """Values must match the template exactly (case-sensitive); stray whitespace is stripped."""
+class TestCaseSensitivityAndWhitespace:
+    """Only `case_sensitive_dimensions` must match the template's case; stray whitespace is stripped."""
 
-    def _service(self, pathways_template, requests_mock):
+    def _service(self, pathways_template, requests_mock, case_sensitive_dimensions=None):
+        if case_sensitive_dimensions is not None:
+            pathways_template["root_schema_declarations"][
+                "case_sensitive_dimensions"
+            ] = case_sensitive_dimensions
         os.environ["ACC_JOB_GATEWAY_SERVER"] = "http://fake-gateway:8000"
         url = (
             f"{os.environ['ACC_JOB_GATEWAY_SERVER']}"
@@ -108,13 +112,59 @@ class TestStrictMatchingAndWhitespace:
         assert validation_row["variable"] == "area"
         assert validation_row["item"] == ["all", "fl", "forest"]
 
-    def test_case_mismatch_is_rejected(self, pathways_template, requests_mock):
-        svc = self._service(pathways_template, requests_mock)
+    @pytest.mark.parametrize("dimensions", [None, [], "not defined", ["model", "not_a_column"]])
+    def test_unlisted_dimension_ignores_case(self, pathways_template, requests_mock, dimensions):
+        svc = self._service(pathways_template, requests_mock, dimensions)
+        validation_row, row = svc.validate_row_data(
+            self._row(region="DE00", item="All|FL", units="Mha")
+        )
+        assert validation_row["region"] == row["region"] == "de00"
+        assert validation_row["item"] == ["all", "fl"]
+        assert validation_row["units"] == "mha"
+        assert svc.validation_metadata["region"] == {"de00"}
+
+    @pytest.mark.parametrize("dimension", ["region", "Region"])
+    def test_listed_dimension_rejects_case_mismatch(self, pathways_template, requests_mock, dimension):
+        svc = self._service(pathways_template, requests_mock, [dimension])
         with pytest.raises(ValueError, match="DE00"):
             svc.validate_row_data(self._row(region="DE00"))
+        # Other dimensions stay case-insensitive
+        svc.validate_row_data(self._row(model="G4M"))
+
+    def test_listed_array_dimension_rejects_case_mismatch(self, pathways_template, requests_mock):
+        svc = self._service(pathways_template, requests_mock, ["item"])
+        with pytest.raises(ValueError, match="FL"):
+            svc.validate_row_data(self._row(item="all|FL"))
+
+    def test_unlisted_dimension_takes_template_spelling(self, pathways_template, requests_mock):
+        pathways_template["map_region"]["UK00"] = {"name": "UK", "description": ""}
+        svc = self._service(pathways_template, requests_mock)
+        validation_row, _ = svc.validate_row_data(self._row(region="uk00"))
+        assert validation_row["region"] == "UK00"
+
+    @pytest.mark.parametrize("validator", [
+        {"value_equals": ["&map_variable", "{variable}", "unit"]},
+        {"is_subset_of_map": ["&map_variable", "{variable}", "units"]},
+        {"regex": {"regexf": "^{unit}$", "fcontext": {"unit": ["&map_variable", "{variable}", "unit"]}}},
+    ])
+    def test_template_validators_follow_case_sensitivity(self, pathways_template, requests_mock, validator):
+        pathways_template["map_variable"]["area"].update(unit="Mha", units=["Mha"])
+        pathways_template["template_validators"] = {"units": validator}
+
+        svc = self._service(pathways_template, requests_mock)
+        svc.validate_row_data(self._row(units="MHA"))
+
+        svc = self._service(pathways_template, requests_mock, ["units"])
+        svc.validate_row_data(self._row(units="Mha"))
+        with pytest.raises(ValueError, match="MHA"):
+            svc.validate_row_data(self._row(units="MHA"))
+
+    def test_non_list_declaration_is_rejected(self, pathways_template, requests_mock):
+        with pytest.raises(TemplateSchemaError, match="case_sensitive_dimensions"):
+            self._service(pathways_template, requests_mock, "region")
 
     def test_header_case_ignored_and_values_preserved(self, pathways_template, requests_mock, tmp_path):
-        svc = self._service(pathways_template, requests_mock)
+        svc = self._service(pathways_template, requests_mock, ["units"])
         csv_path = tmp_path / "mixed_header.csv"
         csv_path.write_text(
             "MODEL,Scenario,REGION,Variable,Item,Units,Year,Value\n"

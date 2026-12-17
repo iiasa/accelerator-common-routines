@@ -73,7 +73,7 @@ class CaseInsensitiveDict(dict):
 
 def lower_header(iterator):
     """Lowercase only the header line so column matching is case-insensitive.
-    Data values keep their original case and must match the template exactly."""
+    Case of data values is handled per dimension, see `case_sensitive_dimensions`."""
     first = next(iterator, None)
     if first is not None:
         yield first.lower()
@@ -198,6 +198,52 @@ class CsvRegionalTimeseriesVerificationService():
 
         self.region_dimension = self.rules['root_schema_declarations']['region_dimension']
 
+        self.set_case_sensitivity_rules()
+
+    def set_case_sensitivity_rules(self):
+        """Dimensions listed in the optional `case_sensitive_dimensions` declaration must match
+        the template exactly. All other dimensions are case-insensitive."""
+        dimensions = self.rules['root_schema_declarations'].get('case_sensitive_dimensions')
+
+        if not dimensions or dimensions == 'not defined':
+            dimensions = []
+
+        if not isinstance(dimensions, list):
+            raise TemplateSchemaError(
+                f"'case_sensitive_dimensions' must be a list of dimensions (found: {dimensions!r})"
+            )
+
+        self.case_sensitive_dimensions = {dimension.strip().lower() for dimension in dimensions}
+
+        # {field: {lowercased map key: map key as spelled in the template}}
+        self.template_spellings = {}
+        for field in self.rules['root']['properties']:
+            spellings = self.template_spellings[field.lower()] = {}
+            for map_key in self.get_map_documents(field) or {}:
+                spellings.setdefault(map_key.lower(), map_key)
+
+    def is_case_sensitive(self, field):
+        return field.lower() in self.case_sensitive_dimensions
+
+    def normalize_case(self, field, value):
+        """Case-insensitive dimensions take the template's spelling if the value is
+        in the template map, and are lowercased otherwise."""
+        if not isinstance(value, str) or self.is_case_sensitive(field):
+            return value
+        if value in (self.get_map_documents(field) or {}):
+            return value
+        lowered = value.lower()
+        return self.template_spellings.get(field.lower(), {}).get(lowered, lowered)
+
+    @staticmethod
+    def fold_case(value):
+        """Lowercase a string, or every string in a collection, for comparison."""
+        if isinstance(value, str):
+            return value.lower()
+        if isinstance(value, (list, tuple, set, dict)):
+            return [item.lower() if isinstance(item, str) else item for item in value]
+        return value
+
 
     def preprocess_row(self, row, schema):
         """ Temporary row to validate array represented as string"""
@@ -240,7 +286,14 @@ class CsvRegionalTimeseriesVerificationService():
     def validate_row_data(self, row):
         # Strip stray leading/trailing whitespace (e.g. 'growing_stock ') from all string values
         row = CaseInsensitiveDict({k: v.strip() if isinstance(v, str) else v for k, v in row.items()})
+        for field in row:
+            row[field] = self.normalize_case(field, row[field])
+
         validation_row = self.preprocess_row(row.copy(), self.rules['root'])
+        for field, value in validation_row.items():
+            if isinstance(value, list):
+                validation_row[field] = [self.normalize_case(field, item) for item in value]
+
         try:
             CustomValidator(
                 validation_row,
@@ -275,6 +328,8 @@ class CsvRegionalTimeseriesVerificationService():
                 
             for row_key in extra_template_validators.keys():
                 lhs = row[row_key]
+                case_sensitive = self.is_case_sensitive(row_key)
+                comparable = (lambda value: value) if case_sensitive else self.fold_case
 
                 condition_object = extra_template_validators[row_key]
 
@@ -287,13 +342,13 @@ class CsvRegionalTimeseriesVerificationService():
                         rhs = self.get_value_from__mapping_pointers(rhs_value_pointer, self.rules, validation_row)
 
                         if condition == 'value_equals':
-                            if lhs != rhs:
+                            if comparable(lhs) != comparable(rhs):
                                 raise ValueError(
                                     f'{lhs} in {row_key} column must be equal to {rhs}.'
                                 )
                         
                         if condition == 'is_subset_of_map':
-                            if not lhs in rhs:
+                            if comparable(lhs) not in comparable(rhs):
                                 raise ValueError(
                                     f'{lhs} in {row_key} column must be member of {rhs}.'
                                 )
@@ -315,7 +370,7 @@ class CsvRegionalTimeseriesVerificationService():
                         
                         pattern = regexf.format(**resolved_fcontext)
 
-                        if not re.match(pattern, lhs.strip()):
+                        if not re.match(pattern, lhs.strip(), 0 if case_sensitive else re.IGNORECASE):
                             raise ValueError(f"Value {lhs}  did not match pattern {pattern}")
 
         # Harvest metadata only after the row has passed every check
