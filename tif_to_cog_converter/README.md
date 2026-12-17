@@ -27,7 +27,7 @@ With `DEVELOPMENT` set, outputs go to `./outputs` instead of `/mnt/output`.
 - **Compression.** DEFLATE, with predictor 2 for integers and predictor 3 for floats. A predictor only reorders bytes and changes no values.
 - **256 × 256 tiles** for the full resolution and the overviews.
 - **Band interleaved** for multi-band files. A viewer showing one band fetches only that band's tiles, not all bands.
-- **Sparse.** Tiles that are entirely nodata are not stored; readers fill them with nodata without any request.
+- **All tiles stored.** Tiles that are entirely nodata are still written; they compress to about 0.5 KB each. GDAL could skip them (`SPARSE_OK`), but geotiff.js 2.x, which many web viewers use (COG Explorer, older OpenLayers), fails on skipped tiles. In a test it could not draw any view that included one.
 - **Statistics on each band**: `STATISTICS_MINIMUM/MAXIMUM/MEAN/STDDEV/VALID_PERCENT`, used by GDAL and viewers for the colour stretch.
 - **Metadata carried over**: band descriptions, band and dataset tags, colour table.
 - **Overviews** down to a single tile. The resampling is chosen per file (see `OVERVIEW_RESAMPLING`).
