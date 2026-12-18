@@ -57,7 +57,8 @@ class CSVRegionalTimeseriesMergeService:
         filename: str,
         files: list[str],
         get_job_token,
-        filepaths: list[str]
+        filepaths: list[str],
+        output_directory: str = '/mnt/output'
     ):
         
         if not filename:
@@ -73,6 +74,10 @@ class CSVRegionalTimeseriesMergeService:
         self.template_rules = None
 
         self.output_filename = filename
+
+        # Anything written to the output directory is collected as job output
+        self.output_csv_filepath = os.path.join(output_directory, f"{filename}.csv")
+        self.output_parquet_filepath = os.path.join(output_directory, f"{filename}.csv.parquet")
 
         self.files = files
         self.filepaths = filepaths
@@ -98,6 +103,20 @@ class CSVRegionalTimeseriesMergeService:
                 raise ValueError(
                     f"Arguments 'bucker_object_id_list' should be of same dataset template of type {first_file_type_id}."
                 )
+
+        # Files are appended without their header, so all columns must be in the same order
+        first_header = self.read_header(self.files[0])
+        for file in self.files[1:]:
+            header = self.read_header(file)
+            if header != first_header:
+                raise ValueError(
+                    f"Columns of '{file}' {header} do not match columns of '{self.files[0]}' {first_header}."
+                )
+
+    @staticmethod
+    def read_header(filepath):
+        with open(filepath, 'r', encoding='utf-8-sig', newline='') as f:
+            return [column.strip().lower() for column in next(csv.reader(f), [])]
            
 
     def get_possible_file_line_break(self, filepath):
@@ -168,9 +187,10 @@ class CSVRegionalTimeseriesMergeService:
 
         column_types = {}
         for col in columns:
-            if col == value_dimension:
+            # Validated files keep their original header, so match columns case-insensitively
+            if col.strip().lower() == value_dimension.lower():
                 column_types[col] = pa.float32()
-            elif col == time_dimension:
+            elif col.strip().lower() == time_dimension.lower():
                 column_types[col] = pa.int32()
             else:
                 column_types[col] = pa.dictionary(pa.int32(), pa.string())
@@ -217,7 +237,7 @@ class CSVRegionalTimeseriesMergeService:
 
             for file in self.files[1:]:
 
-                possible_line_breaks = self.get_possible_file_line_break(self.first_downloaded_filepath)
+                possible_line_breaks = self.get_possible_file_line_break(self.first_file_copy)
 
                 next_downloaded_filepath = file
 
@@ -225,7 +245,7 @@ class CSVRegionalTimeseriesMergeService:
                     with open(next_downloaded_filepath, 'rb') as being_merged_file:
                         
                         if not set([b'\n', b'\r\n', b'\r', b'\n\r']).intersection(set(possible_line_breaks)):
-                            dat = '\n'
+                            dat = b'\n'
                             merged_file.write(dat)
 
                         # Skip the first line of the being_merged_file
@@ -246,14 +266,13 @@ class CSVRegionalTimeseriesMergeService:
 
             self.create_associated_parquet(self.first_file_copy)
 
-            # # rename self.first_file_copy to <output_filename>.csv <self.first_file_copy>.parquet to <output_filename>.csv.parquet
-            # os.rename(self.first_file_copy, f"{self.output_filename}.csv")
-            # os.rename(f"{self.first_file_copy}.parquet", f"{self.output_filename}.csv.parquet")
+            for output_filepath in [self.output_csv_filepath, self.output_parquet_filepath]:
+                if os.path.exists(output_filepath):
+                    raise FileExistsError(f"Output '{output_filepath}' already exists.")
 
-            # move above rename files in ./outputs directory
-            os.makedirs('./outputs', exist_ok=True)
-            shutil.move(self.first_file_copy, f"./outputs/{self.output_filename}.csv")
-            shutil.move(f"{self.first_file_copy}.parquet", f"./outputs/{self.output_filename}.csv.parquet")
+            os.makedirs(os.path.dirname(self.output_csv_filepath), exist_ok=True)
+            shutil.move(self.first_file_copy, self.output_csv_filepath)
+            shutil.move(f"{self.first_file_copy}.parquet", self.output_parquet_filepath)
 
             # Monkey patch serializer
             def monkey_patched_json_encoder_default(encoder, obj):
@@ -266,10 +285,10 @@ class CSVRegionalTimeseriesMergeService:
 
 
             register_validation_via_ipc(
-                f"{os.environ['PROJECT_SLUG']}/job-outputs/{os.environ['JOB_ID']}/merged/{self.output_filename}.csv",
+                f"{os.environ['PROJECT_SLUG']}/job-outputs/{os.environ['JOB_ID']}/{self.output_filename}.csv",
                 dataset_template_id,
                 validation_metadata,
-                [f"{os.environ['PROJECT_SLUG']}/job-outputs/{os.environ['JOB_ID']}/merged/{self.output_filename}.csv.parquet"]
+                []
             )
             print('Merge complete')
 
